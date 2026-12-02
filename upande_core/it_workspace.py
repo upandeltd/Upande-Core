@@ -7,11 +7,14 @@ The same four pieces the Upande CRM app uses, so the two read as one family:
 
   * an animated apps-screen tile (`upande-it-logo.svg`: a monitor's pulse line, the Upande arrow rises out of the screen,
     then it rests as the plain Upande badge);
-  * a tile that opens the workspace's *sidebar* rather than a page, where the site can open one;
+  * a tile that opens the workspace's *sidebar* rather than a page;
   * a desk sidebar of sections with icons, shipped as the `IT Dashboard` module's Sidebar
-    (`it_dashboard/sidebar/it_dashboard/it_dashboard.json`; this frappe keeps navigation per module, and the old Workspace
-    Sidebar is a read-only archive);
+    (`it_dashboard/sidebar/it_dashboard/it_dashboard.json`; this frappe keeps navigation per module);
   * a workspace body that is a Custom HTML Block tile grid, with live counts on the record tiles.
+
+The Desktop Icon can only point at a `Workspace Sidebar` (or an External URL) on the Frappe versions we run, even where
+the per-module `Sidebar` doctype exists, so a `Workspace Sidebar` of the same name is always built from the module's
+sidebar file to give the tile a valid target.
 
 All of it is site data (`standard = 0`), written from here on every migrate rather than shipped as fixtures: `bench migrate`
 leaves an existing Workspace alone, `frappe.reload_doc` needs developer mode, and a standard Desktop Icon without a fixture
@@ -32,6 +35,7 @@ NAME = "IT Dashboard"
 LOGO = "/assets/upande_core/images/upande-it-logo.svg"
 NAV_BLOCK = "IT Dashboard Navigation"
 _BLOCK_SLUG = "it_dashboard_navigation"
+URL = "/desk/it-dashboard"
 
 
 def sync():
@@ -39,10 +43,11 @@ def sync():
 	_nav_block()
 	_workspace()
 	try:
-		_legacy_sidebar()
+		_workspace_sidebar()
 	except Exception:
-		# Never let navigation sugar fail a deploy; the error is logged and the next migrate retries.
-		frappe.log_error(title="IT Dashboard: legacy sidebar")
+		# Never let navigation sugar fail a deploy; the error is logged, the tile falls back to a URL (see _tile_target),
+		# and the next migrate retries.
+		frappe.log_error(title="IT Dashboard: workspace sidebar")
 	_desktop_icon()
 	frappe.db.commit()
 
@@ -54,7 +59,7 @@ def _rename_old():
 			frappe.delete_doc("Workspace", OLD, force=True, ignore_permissions=True)
 		else:
 			frappe.rename_doc("Workspace", OLD, NAME, force=True)
-	# The old name's archived sidebar is never read, but is dropped with it.
+	# The old name's sidebar is dropped with it.
 	if frappe.db.exists("Workspace Sidebar", OLD):
 		frappe.delete_doc("Workspace Sidebar", OLD, force=True, ignore_permissions=True)
 
@@ -77,10 +82,24 @@ def _nav_block():
 	doc.save(ignore_permissions=True)
 
 
-def _legacy_sidebar():
-	"""Older Frappe 16 (before the per-module `Sidebar` doctype) navigates by `Workspace Sidebar`, and never imports the
-	module's sidebar file - so the tile had nothing to open. Build the same sidebar from that file, as site data."""
-	if frappe.db.exists("DocType", "Sidebar") or not frappe.db.exists("DocType", "Workspace Sidebar"):
+def _icon_link_types():
+	"""The link types a Desktop Icon accepts on this site, or None when the field is not a Select (anything goes)."""
+	field = frappe.get_meta("Desktop Icon").get_field("link_type")
+	if not field or field.fieldtype != "Select":
+		return None
+	return {o.strip() for o in (field.options or "").split("\n") if o.strip()}
+
+
+def _workspace_sidebar():
+	"""Build the `Workspace Sidebar` the tile points at, from the module's sidebar file, as site data.
+
+	Older Frappe 16 navigates only by `Workspace Sidebar` and never imports the module's sidebar file. Newer Frappe has
+	the per-module `Sidebar`, but its Desktop Icon still only links to a `Workspace Sidebar`; build one there too unless
+	the icon can point at the `Sidebar` itself."""
+	if not frappe.db.exists("DocType", "Workspace Sidebar"):
+		return
+	allowed = _icon_link_types()
+	if frappe.db.exists("DocType", "Sidebar") and (allowed is None or "Sidebar" in allowed):
 		return
 	path = os.path.join(os.path.dirname(__file__), "it_dashboard", "sidebar", "it_dashboard", "it_dashboard.json")
 	with open(path, encoding="utf-8") as fh:
@@ -135,28 +154,30 @@ def _workspace():
 
 
 def _tile_target():
-	"""Where the apps-screen tile can point on this site.
+	"""(link_type, link_to) for the apps-screen tile: a value the Select accepts, naming a record that exists.
 
-	`link_to` is a Dynamic Link, so it must name a record that exists. Newer Frappe keeps the sidebar per module
-	(`Sidebar`, imported from the module's sidebar file) and never gets a `Workspace Sidebar` from _legacy_sidebar();
-	older Frappe 16 only has the `Workspace Sidebar` that _legacy_sidebar() builds, and not even that if it failed. So use
-	whichever sidebar exists and the desk accepts as a link type, else the workspace, which _workspace() always creates."""
-	field = frappe.get_meta("Desktop Icon").get_field("link_type")
-	allowed = None
-	if field and field.fieldtype == "Select":
-		allowed = {o.strip() for o in (field.options or "").split("\n") if o.strip()}
+	A sidebar first (opens its first link in the same tab), then the workspace where the icon accepts one, and last an
+	External link to the workspace URL, which works but opens in a new tab."""
+	allowed = _icon_link_types()
+
+	def ok(link_type):
+		return allowed is None or link_type in allowed
+
 	for doctype in ("Sidebar", "Workspace Sidebar"):
-		if allowed is not None and doctype not in allowed:
-			continue
-		if frappe.db.exists("DocType", doctype) and frappe.db.exists(doctype, NAME):
+		if ok(doctype) and frappe.db.exists("DocType", doctype) and frappe.db.exists(doctype, NAME):
 			return doctype, NAME
-	return "Workspace", NAME
+	if ok("Workspace") and frappe.db.exists("Workspace", NAME):
+		return "Workspace", NAME
+	frappe.log_error(
+		title="IT Dashboard: tile has no sidebar",
+		message=f"No sidebar named {NAME!r} the Desktop Icon can link to; the tile opens {URL} as an External link.",
+	)
+	return "External", None
 
 
 def _desktop_icon():
-	"""The apps-screen tile: opens the sidebar in the same tab (or the workspace, where there is no sidebar to open),
-	wearing the animated mark. Reconciles the stored layouts too, which hold a copy of each icon's fields
-	(see patches/it_operations_desktop_icon.py)."""
+	"""The apps-screen tile: opens the sidebar in the same tab, wearing the animated mark. Reconciles the stored layouts
+	too, which hold a copy of each icon's fields (see patches/it_operations_desktop_icon.py)."""
 	if not frappe.db.exists("DocType", "Desktop Icon"):
 		return
 	name = frappe.db.get_value("Desktop Icon", {"icon_type": "App", "app": APP}, "name")
@@ -171,13 +192,13 @@ def _desktop_icon():
 		"app": APP,
 		"icon_type": "App",
 		"bg_color": "gray",
-		# Opens the sidebar's first link in the same tab where the site has one; otherwise the workspace. An External link
-		# is origin-prefixed, so the desk treats it as http and opens a new tab.
+		# A sidebar opens its first link in the same tab. An External link is origin-prefixed, so the desk treats it as
+		# http and opens a new tab; it is only the last resort.
 		"link_type": link_type,
 		"link_to": link_to,
-		# Not used for navigation (link_type wins), but Frappe builds icons from workspaces with .startswith() on an
-		# App icon's `link`; None there aborts icon generation for later workspaces.
-		"link": "/desk/it-dashboard",
+		# The URL for an External tile. Otherwise not used for navigation (link_type wins), but Frappe builds icons from
+		# workspaces with .startswith() on an App icon's `link`; None there aborts icon generation for later workspaces.
+		"link": URL,
 		"logo_url": LOGO,
 	}
 	if not doc.is_new() and all(doc.get(k) == v for k, v in wanted.items()):
